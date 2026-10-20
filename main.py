@@ -4,14 +4,15 @@ import os
 import re
 import sys
 from collections import deque
-from typing import Dict, List, Optional, Set
+from datetime import datetime
+from typing import Any, Dict, List, Optional, Set
 
 from dotenv import load_dotenv
 from aiogram import Bot, Dispatcher, F
 from aiogram.enums import ChatAction
 from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError
 from aiogram.filters import Command, CommandStart
-from aiogram.types import Message
+from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
 from google import genai
 from google.genai import types
 
@@ -97,6 +98,31 @@ dialog_histories: Dict[int, deque[Dict[str, str]]] = {}
 
 # Множество чатов, лиды по которым уже отправлены администратору (защита от дублей)
 leads_sent: Set[int] = set()
+
+# Кэш последних лидов для админ-панели (хранит последние 5 карточек)
+recent_leads: deque[Dict[str, Any]] = deque(maxlen=5)
+
+# Общий счетчик входящих сообщений
+total_messages_processed: int = 0
+
+
+def get_admin_keyboard() -> InlineKeyboardMarkup:
+    """Генерирует умную Inline-клавиатуру панели управления администратора."""
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(text="📊 Статистика", callback_data="admin_stats"),
+                InlineKeyboardButton(text="🧪 Тест лида", callback_data="admin_test_lead"),
+            ],
+            [
+                InlineKeyboardButton(text="📋 Последние лиды", callback_data="admin_recent_leads"),
+                InlineKeyboardButton(text="🔄 Сбросить память бота", callback_data="admin_reset_memory"),
+            ],
+            [
+                InlineKeyboardButton(text="❌ Закрыть панель", callback_data="admin_close_panel"),
+            ]
+        ]
+    )
 
 # Регулярные выражения для поиска контактов
 PHONE_REGEX = re.compile(r"(\+?[78][-\s]?\(?\d{3}\)?[-\s]?\d{3}[-\s]?\d{2}[-\s]?\d{2}|\b\d{10,11}\b)")
@@ -304,6 +330,14 @@ async def check_and_notify_lead(message: Message, bot: Bot, history: deque[Dict[
         # 1. Генерируем карточку через Gemini
         summary_card = await generate_lead_summary(full_history_text)
 
+        # Сохраняем в кэш последних лидов
+        recent_leads.append({
+            "time": datetime.now().strftime("%d.%m.%Y %H:%M:%S"),
+            "chat_id": chat_id,
+            "user_info": user_info,
+            "card": summary_card
+        })
+
         # 2. Отправляем карточку администратору в Telegram
         target_admin_id = int(ADMIN_ID)
         logger.info(f"Отправка карточки лида администратору {target_admin_id}...")
@@ -332,23 +366,150 @@ dp = Dispatcher()
 async def handle_admin_command(message: Message):
     """
     Команда панели управления администратора.
+    Доступна строго владельцу бота (ADMIN_ID = 8997030416).
     """
-    if not ADMIN_ID or message.from_user.id != ADMIN_ID:
-        await message.answer("⛔ Доступ разрешен только администратору.")
+    if message.from_user.id != ADMIN_ID:
+        await message.answer("⛔ У вас нет доступа к панели администратора.")
+        return
+
+    admin_greeting = (
+        "👑 **Панель управления администратора NEXUS**\n\n"
+        f"• **ID администратора:** `{ADMIN_ID}`\n"
+        f"• **Модель AI:** `{GEMINI_MODEL}`\n"
+        f"• **Прокси:** `{GEMINI_PROXY_URL}`\n"
+        f"• **Статус бота:** 🟢 Активен и принимает заявки\n\n"
+        "Выберите необходимое действие в меню ниже:"
+    )
+    await message.answer(admin_greeting, reply_markup=get_admin_keyboard())
+
+
+@dp.callback_query(F.data == "admin_stats")
+async def callback_admin_stats(callback: CallbackQuery):
+    """Выводит подробную статистику работы бота."""
+    if callback.from_user.id != ADMIN_ID:
+        await callback.answer("⛔ Доступ запрещен.", show_alert=True)
         return
 
     total_dialogs = len(dialog_histories)
+    total_history_msgs = sum(len(h) for h in dialog_histories.values())
     total_leads = len(leads_sent)
-    admin_text = (
-        "⚙️ **Панель администратора NEXUS**\n\n"
-        f"• **ID администратора:** `{ADMIN_ID}`\n"
-        f"• **Активных диалогов в памяти:** {total_dialogs}\n"
-        f"• **Зафиксировано лидов:** {total_leads}\n"
-        f"• **Текущая модель AI:** `{GEMINI_MODEL}`\n"
-        f"• **Прокси:** `{GEMINI_PROXY_URL}`\n\n"
-        "✅ Все карточки квалифицированных клиентов присылаются в этот чат автоматически."
+
+    stats_text = (
+        "📊 **Текущая статистика бота NEXUS**\n\n"
+        f"• 👥 **Активных диалогов в памяти:** {total_dialogs}\n"
+        f"• 💬 **Сообщений в текущем контексте:** {total_history_msgs}\n"
+        f"• ✉️ **Всего обработано входящих сообщений:** {total_messages_processed}\n"
+        f"• 🎯 **Зафиксировано и отправлено лидов:** {total_leads}\n"
+        f"• 🤖 **Основная модель AI:** `{GEMINI_MODEL}`\n"
+        f"• 🌐 **Прокси:** `{GEMINI_PROXY_URL}`"
     )
-    await message.answer(admin_text)
+    try:
+        await callback.message.edit_text(stats_text, reply_markup=get_admin_keyboard())
+    except Exception:
+        await callback.message.answer(stats_text, reply_markup=get_admin_keyboard())
+    await callback.answer("Статистика обновлена")
+
+
+@dp.callback_query(F.data == "admin_test_lead")
+async def callback_admin_test_lead(callback: CallbackQuery, bot: Bot):
+    """Принудительно генерирует и отправляет тестовую карточку лида администратору."""
+    if callback.from_user.id != ADMIN_ID:
+        await callback.answer("⛔ Доступ запрещен.", show_alert=True)
+        return
+
+    await callback.answer("Генерация тестового лида...")
+
+    test_time = datetime.now().strftime("%d.%m.%Y %H:%M:%S")
+    test_card = (
+        "🧪 **ТЕСТОВАЯ КАРТОЧКА ЛИДА NEXUS**\n"
+        f"*(Проверка отправки в чат администратора: {test_time})*\n\n"
+        "🔥 НОВЫЙ ЛИД NEXUS\n"
+        "• Ниша бизнеса: Автоматизация автосалонов (Тестовый сценарий)\n"
+        "• Задача / проект: Разработка Telegram-бота для записи на тест-драйв с интеграцией в CRM\n"
+        "• Текущие инструменты (Excel, CRM и т.д.): Excel, Telegram\n"
+        "• Согласованное время / дедлайн: Сегодня в 18:00\n"
+        f"• Контакты (телефон / @username): @{callback.from_user.username or 'admin'} (ID: {callback.from_user.id})\n"
+        "• Срочность / готовность: (Высокая / Средняя) — Высокая"
+    )
+
+    try:
+        target_admin_id = int(ADMIN_ID)
+        await bot.send_message(chat_id=target_admin_id, text=test_card)
+        logger.info(f"Тестовая карточка лида успешно отправлена администратору {target_admin_id}.")
+        await callback.message.answer("✅ Тестовая карточка лида успешно отправлена в этот чат!")
+    except Exception as e:
+        logger.error(f"Не удалось отправить тестовую карточку администратору: {e}")
+        await callback.message.answer(f"❌ Не удалось отправить карточку ADMIN_ID {ADMIN_ID}: {e}")
+
+
+@dp.callback_query(F.data == "admin_recent_leads")
+async def callback_admin_recent_leads(callback: CallbackQuery):
+    """Выводит последние 3–5 сохраненных карточек лидов из памяти."""
+    if callback.from_user.id != ADMIN_ID:
+        await callback.answer("⛔ Доступ запрещен.", show_alert=True)
+        return
+
+    if not recent_leads:
+        await callback.answer("В памяти пока нет лидов", show_alert=True)
+        no_leads_text = (
+            "📋 **Последние сохраненные лиды:**\n\n"
+            "В памяти пока нет зафиксированных лидов.\n"
+            "Как только клиент передаст контакты или согласует время связи, карточка появится здесь."
+        )
+        await callback.message.answer(no_leads_text)
+        return
+
+    await callback.answer()
+    items = []
+    for idx, entry in enumerate(reversed(recent_leads), 1):
+        items.append(f"📌 **Лид #{idx}** ({entry['time']}):\n{entry['card']}")
+
+    leads_list_text = "📋 **Последние сохраненные лиды (до 5 шт.):**\n\n" + "\n\n─────────────────\n\n".join(items)
+    await callback.message.answer(leads_list_text)
+
+
+@dp.callback_query(F.data == "admin_reset_memory")
+async def callback_admin_reset_memory(callback: CallbackQuery):
+    """Сбрасывает кэш диалогов и флаги отправки лидов."""
+    if callback.from_user.id != ADMIN_ID:
+        await callback.answer("⛔ Доступ запрещен.", show_alert=True)
+        return
+
+    cleared_dialogs = len(dialog_histories)
+    cleared_leads = len(leads_sent)
+    dialog_histories.clear()
+    leads_sent.clear()
+    recent_leads.clear()
+
+    logger.info(f"Администратор {ADMIN_ID} сбросил память бота ({cleared_dialogs} диалогов, {cleared_leads} лидов).")
+
+    reset_msg = (
+        "🔄 **Память бота успешно очищена!**\n\n"
+        f"• Сброшено диалогов: {cleared_dialogs}\n"
+        f"• Сброшено флагов лидов: {cleared_leads}\n"
+        f"• Очищен кэш последних лидов\n\n"
+        "Теперь вы можете заново протестировать воронку с любого аккаунта с чистого листа."
+    )
+    try:
+        await callback.message.edit_text(reset_msg, reply_markup=get_admin_keyboard())
+    except Exception:
+        await callback.message.answer(reset_msg, reply_markup=get_admin_keyboard())
+    await callback.answer("Память успешно очищена!", show_alert=True)
+
+
+@dp.callback_query(F.data == "admin_close_panel")
+async def callback_admin_close_panel(callback: CallbackQuery):
+    """Закрывает админ-панель."""
+    if callback.from_user.id != ADMIN_ID:
+        await callback.answer("⛔ Доступ запрещен.", show_alert=True)
+        return
+
+    try:
+        await callback.message.delete()
+        await callback.answer("Панель администратора закрыта")
+    except Exception:
+        await callback.message.edit_text("❌ Панель администратора закрыта.")
+        await callback.answer()
 
 
 @dp.message(CommandStart())
@@ -404,7 +565,8 @@ async def handle_text_message(message: Message, bot: Bot):
     """
     chat_id = message.chat.id
     history = get_dialog_history(chat_id)
-    user_text = message.text
+    global total_messages_processed
+    total_messages_processed += 1
 
     logger.info(f"[Чат {chat_id}] Входящее сообщение: {user_text}")
 
