@@ -564,7 +564,9 @@ async def handle_text_message(message: Message, bot: Bot):
     Обработка текстовых сообщений клиента и генерация ответа через Google Gemini API.
     """
     chat_id = message.chat.id
+    user_text = (message.text or "").strip()
     history = get_dialog_history(chat_id)
+
     global total_messages_processed
     total_messages_processed += 1
 
