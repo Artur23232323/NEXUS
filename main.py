@@ -35,12 +35,17 @@ GEMINI_PROXY_URL = os.getenv(
 )
 
 # Настройка администратора для получения лидов
-ADMIN_ID_RAW = os.getenv("ADMIN_ID", "")
-ADMIN_ID: Optional[int] = None
-if ADMIN_ID_RAW.strip().isdigit():
-    ADMIN_ID = int(ADMIN_ID_RAW.strip())
+DEFAULT_ADMIN_ID = 8997030416
+admin_env = os.getenv("ADMIN_ID")
+
+if admin_env:
+    cleaned_admin = admin_env.strip().replace('"', '').replace("'", "")
+    digits_only = "".join(ch for ch in cleaned_admin if ch.isdigit())
+    ADMIN_ID = int(digits_only) if digits_only else DEFAULT_ADMIN_ID
 else:
-    logger.info("ADMIN_ID не задан или содержит плейсхолдер. Уведомления администратору будут логироваться.")
+    ADMIN_ID = DEFAULT_ADMIN_ID
+
+logger.info(f"Загружен ADMIN_ID: {ADMIN_ID} (тип: {type(ADMIN_ID)})")
 
 if not BOT_TOKEN or BOT_TOKEN == "YOUR_TELEGRAM_BOT_TOKEN_HERE":
     logger.warning("Внимание: BOT_TOKEN не задан или содержит плейсхолдер в .env!")
@@ -300,20 +305,20 @@ async def check_and_notify_lead(message: Message, bot: Bot, history: deque[Dict[
         summary_card = await generate_lead_summary(full_history_text)
 
         # 2. Отправляем карточку администратору в Telegram
-        if ADMIN_ID:
-            logger.info(f"Отправка карточки лида администратору {ADMIN_ID}...")
-            try:
-                await bot.send_message(chat_id=ADMIN_ID, text=summary_card)
-                logger.info(f"[Чат {chat_id}] Карточка лида успешно отправлена администратору [ID: {ADMIN_ID}].")
-                leads_sent.add(chat_id)
-            except (TelegramBadRequest, TelegramForbiddenError) as err:
-                logger.warning(
-                    f"Не удалось отправить карточку лида администратору ({err}). "
-                    "Администратор еще не нажал /start в боте!"
-                )
-                leads_sent.add(chat_id)
-        else:
-            logger.warning(f"[Чат {chat_id}] Лид сформирован, но ADMIN_ID не настроен. Карточка:\n{summary_card}")
+        target_admin_id = int(ADMIN_ID)
+        logger.info(f"Отправка карточки лида администратору {target_admin_id}...")
+        try:
+            await bot.send_message(chat_id=target_admin_id, text=summary_card)
+            logger.info(f"[Чат {chat_id}] Карточка лида успешно отправлена администратору [ID: {target_admin_id}].")
+            leads_sent.add(chat_id)
+        except (TelegramBadRequest, TelegramForbiddenError) as err:
+            logger.warning(
+                f"Не удалось отправить карточку лида администратору ({err}). "
+                "Администратор еще не нажал /start в боте!"
+            )
+            leads_sent.add(chat_id)
+        except Exception as e:
+            logger.error(f"Не удалось отправить карточку ADMIN_ID {target_admin_id}: {e}")
             leads_sent.add(chat_id)
 
     except Exception as e:
@@ -446,8 +451,7 @@ async def main():
         return
 
     bot = Bot(token=BOT_TOKEN)
-    admin_status = f"ID: {ADMIN_ID}" if ADMIN_ID else "не настроен (уведомления в лог)"
-    logger.info(f"Запуск Telegram-бота продажника NEXUS (модель: {GEMINI_MODEL}, администратор: {admin_status})...")
+    logger.info(f"Запуск Telegram-бота продажника NEXUS (модель: {GEMINI_MODEL}, администратор: ID {ADMIN_ID})...")
 
     # Сбрасываем накопившиеся апдейты и запускаем polling
     await bot.delete_webhook(drop_pending_updates=True)
