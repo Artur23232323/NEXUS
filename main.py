@@ -1,15 +1,17 @@
 import asyncio
+import html
 import logging
 import os
 import re
 import sys
 from collections import deque
 from datetime import datetime
-from typing import Any, Dict, List, Optional, Set
+from typing import Any, Dict, Iterable, List, Optional, Set
 
 from dotenv import load_dotenv
 from aiogram import Bot, Dispatcher, F
-from aiogram.enums import ChatAction
+from aiogram.client.default import DefaultBotProperties
+from aiogram.enums import ChatAction, ParseMode
 from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError
 from aiogram.filters import Command, CommandStart
 from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
@@ -27,24 +29,28 @@ logging.basicConfig(
 )
 logger = logging.getLogger("nexus_sales_bot")
 
-BOT_TOKEN = os.getenv("BOT_TOKEN")
-GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
-GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-flash-lite-latest")
-GEMINI_PROXY_URL = os.getenv(
-    "GEMINI_PROXY_URL", 
-    "https://holy-wildflower-94af.arturgobin44.workers.dev"
+def _get_clean_env(name: str, default: str = "") -> str:
+    """Считывает переменную окружения, очищая пробелы, переводы строк и кавычки."""
+    raw = os.getenv(name)
+    if not raw:
+        return default
+    cleaned = raw.strip().replace('"', "").replace("'", "")
+    return cleaned if cleaned else default
+
+
+BOT_TOKEN = _get_clean_env("BOT_TOKEN")
+GEMINI_API_KEY = _get_clean_env("GEMINI_API_KEY")
+GEMINI_MODEL = _get_clean_env("GEMINI_MODEL", "gemini-3.1-flash-lite")
+GEMINI_PROXY_URL = _get_clean_env(
+    "GEMINI_PROXY_URL",
+    "https://holy-wildflower-94af.arturgobin44.workers.dev",
 )
 
 # Настройка администратора для получения лидов
 DEFAULT_ADMIN_ID = 8997030416
-admin_env = os.getenv("ADMIN_ID")
-
-if admin_env:
-    cleaned_admin = admin_env.strip().replace('"', '').replace("'", "")
-    digits_only = "".join(ch for ch in cleaned_admin if ch.isdigit())
-    ADMIN_ID = int(digits_only) if digits_only else DEFAULT_ADMIN_ID
-else:
-    ADMIN_ID = DEFAULT_ADMIN_ID
+admin_env = _get_clean_env("ADMIN_ID")
+digits_only = "".join(ch for ch in admin_env if ch.isdigit())
+ADMIN_ID = int(digits_only) if digits_only else DEFAULT_ADMIN_ID
 
 logger.info(f"Загружен ADMIN_ID: {ADMIN_ID} (тип: {type(ADMIN_ID)})")
 
@@ -54,19 +60,41 @@ if not BOT_TOKEN or BOT_TOKEN == "YOUR_TELEGRAM_BOT_TOKEN_HERE":
 if not GEMINI_API_KEY or GEMINI_API_KEY == "YOUR_GEMINI_API_KEY_HERE":
     logger.warning("Внимание: GEMINI_API_KEY не задан или содержит плейсхолдер в .env!")
 
-# Инициализация официального клиента Google GenAI с Cloudflare Worker reverse-proxy
+# Инициализация клиентов Google GenAI (явно задаем api_version='v1beta' для совместимости с SDK 3.x)
+_retry_opts = types.HttpRetryOptions(attempts=1)
 client = genai.Client(
     api_key=GEMINI_API_KEY,
-    http_options=types.HttpOptions(base_url=GEMINI_PROXY_URL)
+    http_options=types.HttpOptions(
+        base_url=GEMINI_PROXY_URL,
+        api_version="v1beta",
+        timeout=8000,
+        retry_options=_retry_opts,
+    ),
 ) if GEMINI_API_KEY else None
 
-# Список моделей для автопереключения при исчерпании лимитов (429)
-MODELS_TO_TRY = list(dict.fromkeys([
-    GEMINI_MODEL,
+# Резервный клиент напрямую к Google API (на случай недоступности Worker с IP сервера)
+direct_client = genai.Client(
+    api_key=GEMINI_API_KEY,
+    http_options=types.HttpOptions(
+        api_version="v1beta",
+        timeout=8000,
+        retry_options=_retry_opts,
+    ),
+) if GEMINI_API_KEY else None
+
+# Самые быстрые стабильные модели идут первыми (~0.6-1.2 сек)
+_BASE_MODELS = [
+    "gemini-3.1-flash-lite",
+    "gemini-3.5-flash-lite",
     "gemini-flash-lite-latest",
-    "gemini-flash-latest",
-    "gemini-3.8-flash"
-]))
+    "gemini-3.5-flash",
+    "gemini-3.6-flash",
+    "gemini-3-flash-preview",
+]
+if GEMINI_MODEL and GEMINI_MODEL not in ("gemini-flash-lite-latest", ""):
+    MODELS_TO_TRY = list(dict.fromkeys([GEMINI_MODEL, *_BASE_MODELS]))
+else:
+    MODELS_TO_TRY = list(dict.fromkeys([*_BASE_MODELS, GEMINI_MODEL]))
 
 # Системный промпт эксперта по B2B-продажам NEXUS
 SYSTEM_PROMPT = """
@@ -78,18 +106,19 @@ SYSTEM_PROMPT = """
 2. Комплексное IT-внедрение для бизнеса (настройка и связка CRM: amoCRM/Битрикс24, веб-сервисы, интеграции по API, сквозная аналитика).
 
 ПРАВИЛА И СТРУКТУРА ДИАЛОГА:
-1. ПРАВИЛО ОДНОГО ВОПРОСА: Каждая твоя реплика ОБЯЗАТЕЛЬНО должна заканчиваться ОДНИМ конкретным целевым вопросом. Не задавай по 2-3 вопроса за раз.
+1. ПРАВИЛО ОДНОГО ВОПРОСА: Каждая твоя реплика ОБЯЗАТЕЛЬНО должна заканчиваться ОДНИМ простым и конкретным вопросом (не задавай 2 вопроса сразу и не склеивай разные вопросы через «или»).
 2. ЭТАПЫ ПРОДАЖ:
    - Приветствие и установление контакта: теплое, уверенное приветствие.
    - Выявление потребности: спроси про нишу, текущий объем заявок/рутины, какие задачи сейчас отнимают больше всего времени у команды.
-   - Демонстрация экспертности: покажи на конкретном примере, как бот или интеграция с CRM решают именно его проблему (например, «У вас будет автоматический сбор лидов и напоминания, менеджеры освободят 3-4 часа в день»).
+   - Демонстрация экспертности: покажи на конкретном примере, как бот или интеграция с CRM решают именно его проблему (например, «Бот сам заберет заявку и передаст менеджеру, экономя 3–4 часа в день»).
    - Закрытие на шаг: когда потребность ясна, не давай сухие технические простыни, а предлагай созвониться на 15 минут или передать контакты разработчику для точного расчета архитектуры.
 3. ЦЕНООБРАЗОВАНИЕ:
    - Не называй жестких цифр с потолка.
-   - Формулируй так: «Стоимость зависит от логики и необходимых интеграций: типовые воронки стартуют от небольших бюджетов, а кастомные системы с CRM рассчитываются индивидуально. Чтобы не гадать, какой именно функционал вам сейчас критичен?»
-4. СТИЛЬ РЕЧИ:
-   - Лаконичный, живой, профессиональный (2–4 предложения на реплику).
-   - Никаких шаблонных робо-фраз («Спасибо за ваш вопрос», «Чем могу служить»). Общайся на равных, как партнер по оцифровке бизнеса.
+   - Формулируй так: «Стоимость зависит от логики и интеграций: типовые воронки стартуют от небольших бюджетов, а кастомные системы с CRM рассчитываются индивидуально. Какой именно функционал для вас сейчас критичен?»
+4. СТИЛЬ И ОФОРМЛЕНИЕ:
+   - Лаконичный, живой, профессиональный стиль (2–3 коротких предложения на реплику, без воды).
+   - Никаких шаблонных робо-фраз («Спасибо за ваш вопрос», «Чем могу служить»). Общайся на равных, как партнер по автоматизации бизнеса.
+   - КАТЕГОРИЧЕСКИ ЗАПРЕЩЕНО использовать Markdown-разметку: никаких звездочек (** или *), решеток (#) и обратных кавычек (`). Пиши чистым обычным текстом.
 """
 
 # Память контекста диалогов (chat_id -> deque сообщений)
@@ -102,8 +131,9 @@ leads_sent: Set[int] = set()
 # Кэш последних лидов для админ-панели (хранит последние 5 карточек)
 recent_leads: deque[Dict[str, Any]] = deque(maxlen=5)
 
-# Общий счетчик входящих сообщений
+# Общий счетчик входящих сообщений и последняя ошибка Gemini для диагностики
 total_messages_processed: int = 0
+last_gemini_error: Optional[str] = None
 
 
 def get_admin_keyboard() -> InlineKeyboardMarkup:
@@ -116,9 +146,10 @@ def get_admin_keyboard() -> InlineKeyboardMarkup:
             ],
             [
                 InlineKeyboardButton(text="📋 Последние лиды", callback_data="admin_recent_leads"),
-                InlineKeyboardButton(text="🔄 Сбросить память бота", callback_data="admin_reset_memory"),
+                InlineKeyboardButton(text="🔄 Проверка Gemini", callback_data="admin_check_gemini"),
             ],
             [
+                InlineKeyboardButton(text="🧹 Сбросить память бота", callback_data="admin_reset_memory"),
                 InlineKeyboardButton(text="❌ Закрыть панель", callback_data="admin_close_panel"),
             ]
         ]
@@ -203,14 +234,118 @@ def get_dialog_history(chat_id: int) -> deque[Dict[str, str]]:
     return dialog_histories[chat_id]
 
 
-async def call_gemini(user_text: str, history: Optional[deque[Dict[str, str]]] = None) -> str:
+def _strip_markdown_noise(text: str) -> str:
+    """Удаляет сырые Markdown-символы (звездочки, решетки, бэктики) для чистого вывода."""
+    cleaned = re.sub(r"^\s{0,3}#{1,6}\s+", "", text, flags=re.MULTILINE)
+    cleaned = re.sub(r"^\s*\*\s+", "• ", cleaned, flags=re.MULTILINE)
+    cleaned = cleaned.replace("**", "").replace("*", "").replace("`", "")
+    return cleaned.strip()
+
+
+def _md_to_telegram_html(text: str) -> str:
     """
-    Генерирует ответ через официальный SDK google-genai с поддержкой прокси и пула моделей.
+    Преобразует случайную Markdown-разметку от модели в безопасный Telegram HTML
+    без звездочек и с экранированием спецсимволов.
     """
+    escaped = html.escape(text.strip(), quote=False)
+    escaped = re.sub(r"^\s{0,3}#{1,6}\s+(.+)$", r"<b>\1</b>", escaped, flags=re.MULTILINE)
+    escaped = re.sub(r"^\s*\*\s+", "• ", escaped, flags=re.MULTILINE)
+    escaped = re.sub(r"\*\*(.+?)\*\*", r"<b>\1</b>", escaped, flags=re.DOTALL)
+    escaped = re.sub(r"`([^`\n]+)`", r"<code>\1</code>", escaped)
+    escaped = escaped.replace("*", "")
+    return escaped
+
+
+async def _send_html_safe(
+    target: Message | Bot,
+    text: str,
+    *,
+    chat_id: Optional[int] = None,
+    reply_markup: Optional[InlineKeyboardMarkup] = None,
+):
+    """Отправляет HTML-сообщение с автоматическим откатом на plain text при ошибке разметки."""
+    try:
+        if isinstance(target, Message):
+            return await target.answer(text=text, parse_mode=ParseMode.HTML, reply_markup=reply_markup)
+        return await target.send_message(
+            chat_id=chat_id,
+            text=text,
+            parse_mode=ParseMode.HTML,
+            reply_markup=reply_markup,
+        )
+    except TelegramBadRequest as err:
+        if "can't parse entities" not in str(err).lower():
+            raise
+        plain = _strip_markdown_noise(re.sub(r"</?(b|i|code|u|s)>", "", text))
+        if isinstance(target, Message):
+            return await target.answer(text=plain, parse_mode=None, reply_markup=reply_markup)
+        return await target.send_message(
+            chat_id=chat_id,
+            text=plain,
+            parse_mode=None,
+            reply_markup=reply_markup,
+        )
+
+
+async def _generate_with_fallback(
+    contents: List[types.Content],
+    *,
+    system_instruction: Optional[str] = None,
+    temperature: float = 0.7,
+    max_output_tokens: int = 320,
+    timeout_sec: float = 8.5,
+    context_label: str = "генерации ответа",
+) -> str:
+    """
+    Универсальный вызов Gemini API с перебором быстрых моделей (v1beta),
+    жестким таймаутом и резервным переключением с прокси на прямой запрос.
+    """
+    global last_gemini_error
     if not client:
         raise ValueError("Клиент Gemini не инициализирован. Проверьте GEMINI_API_KEY в .env")
 
-    # Формируем цепочку сообщений для передачи в SDK
+    config = types.GenerateContentConfig(
+        system_instruction=system_instruction,
+        temperature=temperature,
+        max_output_tokens=max_output_tokens,
+    )
+
+    clients_to_try = [("proxy", client)]
+    if direct_client and GEMINI_PROXY_URL:
+        clients_to_try.append(("direct", direct_client))
+
+    last_error: Optional[Exception] = None
+
+    for transport_name, active_client in clients_to_try:
+        # Для прямого резервного канала пробуем только 2 самые быстрые модели
+        models = MODELS_TO_TRY if transport_name == "proxy" else MODELS_TO_TRY[:2]
+        for model_name in models:
+            try:
+                logger.info(f"[{transport_name}] Запрос ({context_label}) к модели {model_name}...")
+                response = await asyncio.wait_for(
+                    active_client.aio.models.generate_content(
+                        model=model_name,
+                        contents=contents,
+                        config=config,
+                    ),
+                    timeout=timeout_sec,
+                )
+                if response and response.text:
+                    last_gemini_error = None
+                    return response.text.strip()
+            except Exception as e:
+                last_error = e
+                last_gemini_error = f"{model_name} ({transport_name}): {type(e).__name__}: {str(e)[:220]}"
+                logger.warning(f"Модель {model_name} [{transport_name}] недоступна ({e}). Пробуем резервную...")
+                await asyncio.sleep(0.1)
+
+    raise last_error or RuntimeError("Все доступные модели Gemini вернули ошибку.")
+
+
+async def call_gemini(user_text: str, history: Optional[Iterable[Dict[str, str]]] = None) -> str:
+    """
+    Генерирует ответ через официальный SDK google-genai с поддержкой v1beta, прокси и пула моделей.
+    """
     contents: List[types.Content] = []
     if history:
         for msg in history:
@@ -229,27 +364,14 @@ async def call_gemini(user_text: str, history: Optional[deque[Dict[str, str]]] =
         )
     )
 
-    last_error: Optional[Exception] = None
-
-    for model_name in MODELS_TO_TRY:
-        try:
-            logger.info(f"Отправка запроса к модели {model_name}...")
-            response = await client.aio.models.generate_content(
-                model=model_name,
-                contents=contents,
-                config=types.GenerateContentConfig(
-                    system_instruction=SYSTEM_PROMPT,
-                    temperature=0.7,
-                )
-            )
-            if response and response.text:
-                return response.text.strip()
-        except Exception as e:
-            last_error = e
-            logger.warning(f"Модель {model_name} недоступна ({e}). Пробуем резервную...")
-            await asyncio.sleep(0.5)
-
-    raise last_error or RuntimeError("Все доступные модели Gemini вернули ошибку.")
+    return await _generate_with_fallback(
+        contents,
+        system_instruction=SYSTEM_PROMPT,
+        temperature=0.7,
+        max_output_tokens=320,
+        timeout_sec=8.5,
+        context_label="диалог",
+    )
 
 
 async def generate_lead_summary(history_text: str) -> str:
@@ -257,7 +379,7 @@ async def generate_lead_summary(history_text: str) -> str:
     Генерирует структурированную карточку клиента на основе истории переписки для отдела продаж NEXUS.
     """
     summary_prompt = f"""
-Ты — бизнес-аналитик. Сделай структурированную карточку клиента на основе переписки для отдела продаж NEXUS:
+Ты — бизнес-аналитик. Сделай структурированную карточку клиента на основе переписки для отдела продаж NEXUS (без звездочек **):
 
 История:
 {history_text}
@@ -271,37 +393,24 @@ async def generate_lead_summary(history_text: str) -> str:
 • Контакты (телефон / @username): ...
 • Срочность / готовность: (Высокая / Средняя)
 """
-    if not client:
-        raise ValueError("Клиент Gemini не инициализирован.")
-
-    last_error: Optional[Exception] = None
-
-    for model_name in MODELS_TO_TRY:
-        try:
-            logger.info(f"Генерация карточки лида через модель {model_name}...")
-            response = await client.aio.models.generate_content(
-                model=model_name,
-                contents=[types.Content(role="user", parts=[types.Part.from_text(text=summary_prompt)])],
-                config=types.GenerateContentConfig(
-                    temperature=0.2,
-                )
-            )
-            if response and response.text:
-                return response.text.strip()
-        except Exception as e:
-            last_error = e
-            logger.warning(f"Модель {model_name} вернула ошибку при саммари ({e}). Пробуем резерв...")
-            await asyncio.sleep(0.5)
-
-    # Резервный формат карточки, если все AI-модели временно недоступны
-    return (
-        "🔥 НОВЫЙ ЛИД NEXUS\n"
-        f"• Данные и история:\n{history_text}\n"
-        "• Срочность / готовность: Высокая"
-    )
+    try:
+        return await _generate_with_fallback(
+            [types.Content(role="user", parts=[types.Part.from_text(text=summary_prompt)])],
+            temperature=0.2,
+            max_output_tokens=450,
+            timeout_sec=10.0,
+            context_label="саммари лида",
+        )
+    except Exception:
+        # Резервный формат карточки, если все AI-модели временно недоступны
+        return (
+            "🔥 НОВЫЙ ЛИД NEXUS\n"
+            f"• Данные и история:\n{history_text}\n"
+            "• Срочность / готовность: Высокая"
+        )
 
 
-async def check_and_notify_lead(message: Message, bot: Bot, history: deque[Dict[str, str]], user_text: str):
+async def check_and_notify_lead(message: Message, bot: Bot, history: List[Dict[str, str]] | deque[Dict[str, str]], user_text: str):
     """
     Проверяет наличие контактов или согласования времени в сообщении клиента
     и при первом обнаружении отправляет готовую карточку лида администратору.
@@ -317,6 +426,9 @@ async def check_and_notify_lead(message: Message, bot: Bot, history: deque[Dict[
 
     logger.info(f"[Чат {chat_id}] Лид квалифицирован ({reason})! Формирование карточки...")
 
+    # Сразу фиксируем флаг до асинхронной генерации, чтобы избежать дублей при быстрых сообщениях
+    leads_sent.add(chat_id)
+
     # Формируем полный текст истории общения
     user_info = f"{message.from_user.full_name} (@{message.from_user.username or 'отсутствует'}, ID: {message.from_user.id})"
     history_records = [f"Клиент в Telegram: {user_info}"]
@@ -328,34 +440,33 @@ async def check_and_notify_lead(message: Message, bot: Bot, history: deque[Dict[
 
     try:
         # 1. Генерируем карточку через Gemini
-        summary_card = await generate_lead_summary(full_history_text)
+        raw_card = await generate_lead_summary(full_history_text)
+        summary_card = _md_to_telegram_html(raw_card)
 
         # Сохраняем в кэш последних лидов
         recent_leads.append({
             "time": datetime.now().strftime("%d.%m.%Y %H:%M:%S"),
             "chat_id": chat_id,
             "user_info": user_info,
-            "card": summary_card
+            "card": summary_card,
         })
 
         # 2. Отправляем карточку администратору в Telegram
         target_admin_id = int(ADMIN_ID)
         logger.info(f"Отправка карточки лида администратору {target_admin_id}...")
         try:
-            await bot.send_message(chat_id=target_admin_id, text=summary_card)
+            await _send_html_safe(bot, summary_card, chat_id=target_admin_id)
             logger.info(f"[Чат {chat_id}] Карточка лида успешно отправлена администратору [ID: {target_admin_id}].")
-            leads_sent.add(chat_id)
         except (TelegramBadRequest, TelegramForbiddenError) as err:
             logger.warning(
                 f"Не удалось отправить карточку лида администратору ({err}). "
                 "Администратор еще не нажал /start в боте!"
             )
-            leads_sent.add(chat_id)
         except Exception as e:
             logger.error(f"Не удалось отправить карточку ADMIN_ID {target_admin_id}: {e}")
-            leads_sent.add(chat_id)
 
     except Exception as e:
+        leads_sent.discard(chat_id)
         logger.error(f"[Чат {chat_id}] Ошибка при генерации/отправке лида: {e}")
 
 
@@ -373,11 +484,11 @@ async def handle_admin_command(message: Message):
         return
 
     admin_greeting = (
-        "👑 **Панель управления администратора NEXUS**\n\n"
-        f"• **ID администратора:** `{ADMIN_ID}`\n"
-        f"• **Модель AI:** `{GEMINI_MODEL}`\n"
-        f"• **Прокси:** `{GEMINI_PROXY_URL}`\n"
-        f"• **Статус бота:** 🟢 Активен и принимает заявки\n\n"
+        "👑 <b>Панель управления администратора NEXUS</b>\n\n"
+        f"• <b>ID администратора:</b> <code>{ADMIN_ID}</code>\n"
+        f"• <b>Модель AI:</b> <code>{html.escape(MODELS_TO_TRY[0])}</code>\n"
+        f"• <b>Прокси:</b> <code>{html.escape(GEMINI_PROXY_URL)}</code>\n"
+        "• <b>Статус бота:</b> 🟢 Активен и принимает заявки\n\n"
         "Выберите необходимое действие в меню ниже:"
     )
     await message.answer(admin_greeting, reply_markup=get_admin_keyboard())
@@ -395,13 +506,13 @@ async def callback_admin_stats(callback: CallbackQuery):
     total_leads = len(leads_sent)
 
     stats_text = (
-        "📊 **Текущая статистика бота NEXUS**\n\n"
-        f"• 👥 **Активных диалогов в памяти:** {total_dialogs}\n"
-        f"• 💬 **Сообщений в текущем контексте:** {total_history_msgs}\n"
-        f"• ✉️ **Всего обработано входящих сообщений:** {total_messages_processed}\n"
-        f"• 🎯 **Зафиксировано и отправлено лидов:** {total_leads}\n"
-        f"• 🤖 **Основная модель AI:** `{GEMINI_MODEL}`\n"
-        f"• 🌐 **Прокси:** `{GEMINI_PROXY_URL}`"
+        "📊 <b>Текущая статистика бота NEXUS</b>\n\n"
+        f"• 👥 <b>Активных диалогов в памяти:</b> {total_dialogs}\n"
+        f"• 💬 <b>Сообщений в текущем контексте:</b> {total_history_msgs}\n"
+        f"• ✉️ <b>Всего обработано входящих сообщений:</b> {total_messages_processed}\n"
+        f"• 🎯 <b>Зафиксировано и отправлено лидов:</b> {total_leads}\n"
+        f"• 🤖 <b>Приоритетная модель AI:</b> <code>{html.escape(MODELS_TO_TRY[0])}</code>\n"
+        f"• 🌐 <b>Прокси:</b> <code>{html.escape(GEMINI_PROXY_URL)}</code>"
     )
     try:
         await callback.message.edit_text(stats_text, reply_markup=get_admin_keyboard())
@@ -420,16 +531,17 @@ async def callback_admin_test_lead(callback: CallbackQuery, bot: Bot):
     await callback.answer("Генерация тестового лида...")
 
     test_time = datetime.now().strftime("%d.%m.%Y %H:%M:%S")
+    uname = html.escape(callback.from_user.username or "admin")
     test_card = (
-        "🧪 **ТЕСТОВАЯ КАРТОЧКА ЛИДА NEXUS**\n"
-        f"*(Проверка отправки в чат администратора: {test_time})*\n\n"
-        "🔥 НОВЫЙ ЛИД NEXUS\n"
+        "🧪 <b>ТЕСТОВАЯ КАРТОЧКА ЛИДА NEXUS</b>\n"
+        f"<i>(Проверка отправки в чат администратора: {test_time})</i>\n\n"
+        "🔥 <b>НОВЫЙ ЛИД NEXUS</b>\n"
         "• Ниша бизнеса: Автоматизация автосалонов (Тестовый сценарий)\n"
         "• Задача / проект: Разработка Telegram-бота для записи на тест-драйв с интеграцией в CRM\n"
         "• Текущие инструменты (Excel, CRM и т.д.): Excel, Telegram\n"
         "• Согласованное время / дедлайн: Сегодня в 18:00\n"
-        f"• Контакты (телефон / @username): @{callback.from_user.username or 'admin'} (ID: {callback.from_user.id})\n"
-        "• Срочность / готовность: (Высокая / Средняя) — Высокая"
+        f"• Контакты (телефон / @username): @{uname} (ID: {callback.from_user.id})\n"
+        "• Срочность / готовность: Высокая"
     )
 
     try:
@@ -439,7 +551,7 @@ async def callback_admin_test_lead(callback: CallbackQuery, bot: Bot):
         await callback.message.answer("✅ Тестовая карточка лида успешно отправлена в этот чат!")
     except Exception as e:
         logger.error(f"Не удалось отправить тестовую карточку администратору: {e}")
-        await callback.message.answer(f"❌ Не удалось отправить карточку ADMIN_ID {ADMIN_ID}: {e}")
+        await callback.message.answer(f"❌ Не удалось отправить карточку ADMIN_ID {ADMIN_ID}: {html.escape(str(e))}")
 
 
 @dp.callback_query(F.data == "admin_recent_leads")
@@ -452,7 +564,7 @@ async def callback_admin_recent_leads(callback: CallbackQuery):
     if not recent_leads:
         await callback.answer("В памяти пока нет лидов", show_alert=True)
         no_leads_text = (
-            "📋 **Последние сохраненные лиды:**\n\n"
+            "📋 <b>Последние сохраненные лиды:</b>\n\n"
             "В памяти пока нет зафиксированных лидов.\n"
             "Как только клиент передаст контакты или согласует время связи, карточка появится здесь."
         )
@@ -462,10 +574,43 @@ async def callback_admin_recent_leads(callback: CallbackQuery):
     await callback.answer()
     items = []
     for idx, entry in enumerate(reversed(recent_leads), 1):
-        items.append(f"📌 **Лид #{idx}** ({entry['time']}):\n{entry['card']}")
+        items.append(f"📌 <b>Лид #{idx}</b> ({entry['time']}):\n{entry['card']}")
 
-    leads_list_text = "📋 **Последние сохраненные лиды (до 5 шт.):**\n\n" + "\n\n─────────────────\n\n".join(items)
-    await callback.message.answer(leads_list_text)
+    leads_list_text = "📋 <b>Последние сохраненные лиды (до 5 шт.):</b>\n\n" + "\n\n─────────────────\n\n".join(items)
+    await _send_html_safe(callback.message, leads_list_text)
+
+
+@dp.callback_query(F.data == "admin_check_gemini")
+async def callback_admin_check_gemini(callback: CallbackQuery):
+    """Проверяет живую связь с Gemini API и показывает диагностику."""
+    if callback.from_user.id != ADMIN_ID:
+        await callback.answer("⛔ Доступ запрещен.", show_alert=True)
+        return
+
+    await callback.answer("Проверяю Gemini API...")
+    sdk_ver = html.escape(str(getattr(genai, "__version__", "unknown")))
+    models_str = html.escape(", ".join(MODELS_TO_TRY))
+    start_ts = datetime.now()
+    try:
+        test_reply = await call_gemini("Ответь одним словом: Работает")
+        elapsed = (datetime.now() - start_ts).total_seconds()
+        status_text = (
+            "🔄 <b>Диагностика Gemini API — УСПЕШНО</b>\n\n"
+            f"• <b>SDK:</b> <code>google-genai {sdk_ver}</code> (<code>v1beta</code>)\n"
+            f"• <b>Время ответа:</b> {elapsed:.2f} сек\n"
+            f"• <b>Ответ модели:</b> {_md_to_telegram_html(test_reply)}\n"
+            f"• <b>Пул моделей:</b> <code>{models_str}</code>"
+        )
+    except Exception as e:
+        err_msg = html.escape(f"{type(e).__name__}: {str(e)[:300]}")
+        last_err = html.escape(str(last_gemini_error or "нет"))
+        status_text = (
+            "❌ <b>Диагностика Gemini API — ОШИБКА</b>\n\n"
+            f"• <b>SDK:</b> <code>google-genai {sdk_ver}</code> (<code>v1beta</code>)\n"
+            f"• <b>Ошибка:</b> <code>{err_msg}</code>\n"
+            f"• <b>Последняя зафиксированная ошибка:</b> <code>{last_err}</code>"
+        )
+    await _send_html_safe(callback.message, status_text)
 
 
 @dp.callback_query(F.data == "admin_reset_memory")
@@ -484,10 +629,10 @@ async def callback_admin_reset_memory(callback: CallbackQuery):
     logger.info(f"Администратор {ADMIN_ID} сбросил память бота ({cleared_dialogs} диалогов, {cleared_leads} лидов).")
 
     reset_msg = (
-        "🔄 **Память бота успешно очищена!**\n\n"
+        "🔄 <b>Память бота успешно очищена!</b>\n\n"
         f"• Сброшено диалогов: {cleared_dialogs}\n"
         f"• Сброшено флагов лидов: {cleared_leads}\n"
-        f"• Очищен кэш последних лидов\n\n"
+        "• Очищен кэш последних лидов\n\n"
         "Теперь вы можете заново протестировать воронку с любого аккаунта с чистого листа."
     )
     try:
@@ -521,18 +666,19 @@ async def handle_start_command(message: Message):
     history = get_dialog_history(chat_id)
     history.clear()
 
-    welcome_text = (
-        "👋 Здравствуйте! Рад приветствовать вас в **NEXUS**.\n\n"
-        "Мы специализируемся на комплексной оцифровке и автоматизации бизнеса:\n"
-        "• 🤖 **Умные Telegram-боты** — автоворонки, интеграция с AI-ассистентами, каталоги и Mini Apps.\n"
-        "• 🌐 **Веб-сервисы и сайты** — современные лендинги, порталы и кастомная веб-разработка.\n"
-        "• ⚙️ **Внедрение CRM и связки** — настройка amoCRM / Битрикс24, сквозная аналитика и интеграции по API.\n\n"
-        "Освобождаем командам до 3–4 часов в день от рутины и помогаем не терять ни одного лида.\n\n"
-        "Подскажите, какую сферу бизнеса вы представляете и какую ключевую задачу хотите решить в первую очередь?"
+    welcome_text_html = (
+        "👋 Здравствуйте! Добро пожаловать в <b>NEXUS</b>.\n\n"
+        "Мы автоматизируем бизнес-процессы и помогаем не терять ни одного клиента:\n"
+        "• 🤖 <b>Умные Telegram-боты</b> — автоворонки, AI-ассистенты, каталоги и Mini Apps.\n"
+        "• 🌐 <b>Сайты и веб-сервисы</b> — лендинги, личные кабинеты и интеграции по API.\n"
+        "• ⚙️ <b>Внедрение CRM</b> — настройка amoCRM / Битрикс24 и сквозная аналитика.\n\n"
+        "Снимаем с команды до 3–4 часов рутины в день и выстраиваем прозрачный учёт заявок.\n\n"
+        "Подскажите, чем занимается ваш бизнес и какую задачу хотите решить в первую очередь?"
     )
 
-    history.append({"role": "model", "content": welcome_text})
-    await message.answer(welcome_text)
+    welcome_text_plain = re.sub(r"</?b>", "", welcome_text_html)
+    history.append({"role": "model", "content": welcome_text_plain})
+    await message.answer(welcome_text_html)
 
 
 @dp.message(F.contact)
@@ -546,7 +692,7 @@ async def handle_contact_share(message: Message, bot: Bot):
     contact_text = f"Поделился контактом: {contact.phone_number} ({contact.first_name} {contact.last_name or ''})"
 
     logger.info(f"[Чат {chat_id}] Получен контакт через Telegram: {contact_text}")
-    await check_and_notify_lead(message, bot, history, contact_text)
+    asyncio.create_task(check_and_notify_lead(message, bot, list(history), contact_text))
 
     # Ответ клиенту
     reply_text = (
@@ -572,8 +718,9 @@ async def handle_text_message(message: Message, bot: Bot):
 
     logger.info(f"[Чат {chat_id}] Входящее сообщение: {user_text}")
 
-    # Проверка на наличие контактных данных и отправка лида администратору
-    await check_and_notify_lead(message, bot, history, user_text)
+    # Не задерживаем ответ клиенту генерацией карточки — запускаем проверку лида в фоне
+    history_snapshot = list(history)
+    asyncio.create_task(check_and_notify_lead(message, bot, history_snapshot, user_text))
 
     # Отображаем статус 'печатает...' в чате
     try:
@@ -583,13 +730,15 @@ async def handle_text_message(message: Message, bot: Bot):
 
     # Генерация ответа через Gemini
     try:
-        reply_text = await call_gemini(user_text, history)
+        raw_reply = await call_gemini(user_text, history)
+        clean_reply = _strip_markdown_noise(raw_reply)
+        formatted_reply = _md_to_telegram_html(raw_reply)
 
-        # Сохраняем в историю диалога
+        # Сохраняем чистый текст в историю диалога
         history.append({"role": "user", "content": user_text})
-        history.append({"role": "model", "content": reply_text})
+        history.append({"role": "model", "content": clean_reply})
 
-        await message.answer(text=reply_text)
+        await _send_html_safe(message, formatted_reply)
         logger.info(f"[Чат {chat_id}] Ответ отправлен успешно.")
 
     except Exception as e:
@@ -599,8 +748,6 @@ async def handle_text_message(message: Message, bot: Bot):
             "Сейчас как раз разбираем проекты — подскажите в двух словах, "
             "какую задачу или процесс вам сейчас важнее всего автоматизировать?"
         )
-        history.append({"role": "user", "content": user_text})
-        history.append({"role": "model", "content": fallback_text})
         await message.answer(text=fallback_text)
 
 
@@ -614,8 +761,12 @@ async def main():
         logger.error("Запуск невозможен: укажите корректный GEMINI_API_KEY в файле .env!")
         return
 
-    bot = Bot(token=BOT_TOKEN)
-    logger.info(f"Запуск Telegram-бота продажника NEXUS (модель: {GEMINI_MODEL}, администратор: ID {ADMIN_ID})...")
+    bot = Bot(token=BOT_TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
+    sdk_ver = getattr(genai, "__version__", "unknown")
+    logger.info(
+        f"Запуск Telegram-бота продажника NEXUS (SDK: {sdk_ver}, API: v1beta, "
+        f"модели: {MODELS_TO_TRY}, администратор: ID {ADMIN_ID})..."
+    )
 
     # Сбрасываем накопившиеся апдейты и запускаем polling
     await bot.delete_webhook(drop_pending_updates=True)
